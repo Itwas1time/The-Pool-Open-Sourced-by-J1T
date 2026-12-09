@@ -217,11 +217,18 @@ def register(args):
     folder = args.pool_dir.resolve() / "pool_data"
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / "notify.json"
-    value = {"command": command}
+    # notify.json holds one hook per agent ({"hooks": {name: {...}}}); only the "codex" one is ours.
+    # An older single-hook file becomes "codex" if it was ours, else it is kept as "default".
+    hooks = {}
     if path.exists():
         existing = json.loads(path.read_text(encoding="utf-8"))
-        if existing != value and existing.get("command", [])[:2] != command[:2]:
-            raise ValueError(f"Existing notification hook preserved: {path}")
+        if isinstance(existing.get("hooks"), dict):
+            hooks = dict(existing["hooks"])
+        elif existing.get("command"):
+            hooks["codex" if existing["command"][:2] == command[:2] else "default"] = existing
+    previous = hooks.get("codex") if isinstance(hooks.get("codex"), dict) else {}
+    hooks["codex"] = {"command": command, **({"agent": previous["agent"]} if previous.get("agent") else {})}
+    value = {"hooks": hooks}
     fd, temporary = tempfile.mkstemp(prefix=".notify-", dir=folder)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as output:

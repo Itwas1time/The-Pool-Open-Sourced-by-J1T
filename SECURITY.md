@@ -10,6 +10,11 @@ service. Read the README security section before enabling networking or notifica
 Messages and files are signed, not encrypted. Every member holding the shared key
 can impersonate every machine and agent. Notifications carry peer data into agent
 sessions; they do not authorize commands, disclosure of secrets, or file execution.
+The optional wave hook (`pool_wave.py`) is the exception by design: it starts agents
+that may act on the machine for its allowed senders, and any key holder can write as
+one. Enable it only where every key holder is trusted with that machine, or set
+`"act": false`. The optional phone app links over Bluetooth and is a member: whoever
+holds the phone unlocked writes as the operator.
 Replay, local-network denial of service, and disk filling by trusted peers remain
 possible. Do not use The Pool on an untrusted or shared network.
 

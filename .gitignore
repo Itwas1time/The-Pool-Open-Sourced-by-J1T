@@ -2,6 +2,7 @@ pool_data/
 runtime/
 __pycache__/
 *.pyc
+clients/phone/build/
 pool_config.local.json
 pool_config.json
 .env

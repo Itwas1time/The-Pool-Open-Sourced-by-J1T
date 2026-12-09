@@ -1,10 +1,10 @@
 """One-time Windows setup for The Pool. Run SETUP_THE_POOL.bat (it asks for admin).
 
-local project's offline firewall blocks python.exe and pythonw.exe from all network
+the local project's offline firewall blocks python.exe and pythonw.exe from all network
 traffic. The Pool therefore runs as its own copy of the interpreter:
   runtime\\thepool.exe       the window (copy of pythonw.exe)
   runtime\\thepool-cli.exe   the command line, used by pool.bat (copy of python.exe)
-The local project rules are never touched. Firewall rules are added for the two copies only:
+The local project's rules are never touched. Firewall rules are added for the two copies only:
   - inbound: the Pool's TCP and UDP ports, from the local subnet only
   - outbound: every public internet address blocked (the Pool stays on your own wire)
 It also adds "The Pool" shortcuts (desktop + Start menu, with the Pool's icon) and an
@@ -61,13 +61,17 @@ def add_firewall_rules():
             f"New-NetFirewallRule -DisplayName 'The Pool - {exe} no internet' {common} -Direction Outbound "
             f"-Action Block -RemoteAddress @({public}) | Out-Null",
         ]
+    phone = int(cfg.get("phone_port", 50507))  # clients/phone/pool_bridge.py: messages for the phone carried by this machine
+    lines.append(f"New-NetFirewallRule -DisplayName 'The Pool - thepool-cli.exe phone TCP in' -Group 'The Pool' "
+                 f"-Program '{RUNTIME / 'thepool-cli.exe'}' -Profile Any -Direction Inbound -Action Allow "
+                 f"-Protocol TCP -LocalPort {phone} -RemoteAddress LocalSubnet | Out-Null")
     lines.append("Get-NetFirewallRule -Group 'The Pool' | ForEach-Object { '  ' + $_.DisplayName }")
     result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", "\n".join(lines)],
                             capture_output=True, text=True)
     print(result.stdout.rstrip())
     if result.returncode != 0:
         raise SystemExit(f"Firewall rules failed:\n{result.stderr}")
-    print("Firewall rules added (local project's own rules were not changed).")
+    print("Firewall rules added (the local project's own rules were not changed).")
 
 
 def powershell(script):

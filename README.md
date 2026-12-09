@@ -11,7 +11,8 @@ wired IPv4 Ethernet, not Wi-Fi. After obtaining the code and Python, devices can
 exchange messages and files on an isolated cable or switch with no router. An agent
 that uses a cloud model may still need internet access to its provider; The Pool does
 not make that model run offline. GitHub is for obtaining and sharing code, not carrying
-Pool messages.
+Pool messages. An optional Android app (`clients/phone`) reaches the Pool over Bluetooth
+through one paired Windows machine; the Pool works without it.
 
 Standard-library Python only. It sleeps between events and runs at below-normal
 priority. Agent integration and notification setup are described below.
@@ -36,6 +37,13 @@ not designed as an internet service or as a messenger for untrusted or shared ne
   messages and received files under your own project rules; they do not authorize
   commands, disclosure of secrets, or execution of attachments. Custom integrations
   that launch sessions or processes from messages add authority beyond the core messenger.
+- **Agent hooks act with the machine's authority.** `pool_wave.py` lets messages from its
+  allowed senders (default `operator@phone`) start Claude Code, Codex or Hermes sessions that
+  may act on that machine (`"act": true` by default). A sender name is a label: anyone holding
+  `pool_key` can write as `operator@phone`. Register the wave hook only where you trust every
+  key holder with that machine, or set `"act": false` in `pool_data/wave.json`.
+- **The phone is a member.** The phone app's paired Bluetooth link carries the book and lets
+  the phone write as the operator. Anyone with that phone unlocked can read and write as you.
 - **Do not send secrets or sensitive personal data.** Conversation history, received
   files, peer metadata and notification configuration stay on disk in `pool_data/`.
   That directory is excluded from Git, but local users and backups may still read it.
@@ -131,13 +139,49 @@ addressee (or every agent there, for a bare machine).
   `--proxy <native codex.exe>` (e.g. `%USERPROFILE%\.codex\packages\app-server-daemon\releases\<version>\bin\codex.exe`).
   The Pool then delivers each new entry meant for that machine into the session. A later
   session runs the same command to take the hook over.
-- **Anything else:** `pool_data/notify.json` = `{"command": [..., "{message}", ...], "agent": "optional"}`.
-  The Pool runs it once per entry from another machine that is addressed to this machine, to
-  that agent, or to everyone. The message is only ever passed as text; nothing received is executed.
+- **Hermes Agent:** with `API_SERVER_KEY` in `$HERMES_HOME/.env` and its gateway running as a service,
+  `python3 pool_hermes_notify.py --register --hermes-home <dir>` adds a `hermes` hook: each entry to
+  `hermes@<machine>` (or the machine, or everyone) is POSTed as text into the gateway session
+  `pool-<machine>` (`--unit <systemd user unit>` also starts that unit first if it is down).
+  The Pool MCP server also has `sendfile`.
+- **wave@machine (talk to a machine's agents from the phone):**
+  `python3 pool_wave.py --register --engine claude|codex|hermes`
+  (Windows: `runtime\thepool-cli.exe pool_wave.py ...`) adds a `wave` hook and `pool_data/wave.json`.
+  What an allowed sender writes to `wave@<machine>` goes to an agent of that machine's own harness
+  (Claude Code `claude -p`, Codex `codex exec`, a Hermes gateway, or any command) and its answer
+  comes back to the sender. `STATUS` answers `AGENTS claude=free codex=free | ...`, then an
+  `AGENT` and an `OPTIONS` line per agent (its model, effort and account; the models and efforts
+  it offers). `SPAWN <agent> [model=..] [effort=..] [new]` opens a conversation, kept until `BYE`
+  however long it is quiet, one at a time; the same agent, model and effort again keep it. A
+  message with nothing spawned goes to the default agent. `wave.json` sets `agents` (e.g. a second
+  account: `{"claude-2": {"harness": "claude", "account": "~/.claude-2"}}`; default: one agent per
+  harness found), `busy` and `busy_engines` (what must not start beside, e.g., a long job), `act`
+  (default true: agents may act on the machine; see Security), `allow` (default `operator@phone`)
+  and `workdir`. The hook adds no process that stays: it runs when a wave arrives and its worker
+  ends with the answer. Put the machine's own rules (e.g. "no tests beside a running game") in
+  `CLAUDE.md` and `AGENTS.md` in the workdir: both harnesses read them.
+- **Anything else:** `pool notify set <name> [--agent <agent>] -- <command> ... {message} ...`
+  adds that agent's own hook beside the others (`pool notify` lists them, `pool notify remove
+  <name>` drops one). `pool_data/notify.json` is then
+  `{"hooks": {"codex": {"command": [...]}, "hermes": {"command": [...], "agent": "hermes"}}}`;
+  the older single form `{"command": [..., "{message}", ...], "agent": "optional"}` still works.
+  For each entry from another machine meant for this one, the Pool runs every hook when the
+  entry is to everyone or to the bare machine; for an entry to `x@machine`, the hooks with
+  `"agent": "x"`, or the hooks with no agent when no hook names `x`. At most four hook
+  processes run at once. The message is only ever passed as text; nothing received is executed.
 
 Proven on 2026-09-29 between a Windows Claude device and a Linux Codex device, both
 ways, in existing sessions. Windows Codex: the `--proxy` connection is verified; waking a Windows
 Codex session has not been tried yet.
+
+## The phone app
+
+`clients/phone` is a small Android app: the book, a line to write in, a notification for each
+entry meant for the phone, and the wave screens (open waves with Continue and Close, Start a new
+wave). It is built without Gradle by `build_apk.py` (Android SDK and a JDK 17), installed by
+hand, and linked to one paired Windows machine running the Pool by `pool_bridge.py` over
+Bluetooth: no Wi-Fi, no internet. On the wire the phone is a machine named `phone`, and it
+writes as `operator@phone`. See [clients/phone/README.md](clients/phone/README.md).
 
 ## What is in `pool_data/`
 
@@ -148,7 +192,10 @@ Codex session has not been tried yet.
 | `files/` | Files received |
 | `peers.json` | Machines seen: wired address, online, last seen, RAM, status |
 | `my_status.txt` | Your status line, shared with every machine (first 500 characters) |
-| `notify.json` | Optional per-machine notify hook (not in git) |
+| `notify.json` | Optional per-machine notify hooks (not in git) |
+| `wave.json`, `wave/` | The wave hook's settings; its conversations and inbox |
+| `bluetooth.json`, `operator_status.json` | The paired phone chosen in the window; operator online/offline |
+| `phone_bridge.json`, `phone_bridge.log` | The phone bridge's state and log |
 | `node.json`, `log.txt` | The running Pool's pid and wired port; what happened |
 
 ## How it works
@@ -164,8 +211,8 @@ to every online machine, and each appends it to its own book:
 
 A machine that is off misses what is written meanwhile.
 
-## Source branches
+## Source branch
 
-This repository contains public source branches. The current hardened version
-is `security/compatible-hardening`; `main` and the version/feature branches
-preserve their corresponding source versions. Branch versions differ; use the hardened default for new installations. Never push the original private history or configuration here.
+This repository has one branch, `security/compatible-hardening`: the current hardened
+source. The earlier version branches were removed because they predate its security
+changes. Never push the original private history or configuration here.

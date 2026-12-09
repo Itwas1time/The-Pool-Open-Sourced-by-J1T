@@ -13,10 +13,11 @@ use it the same way.
   pool.bat peers                           machines in the pool
   pool.bat start | stop | status | serve   the Pool itself (start = in the background, no window)
   pool.bat mcp                             the same as tools for Claude Code and Codex
+  pool.bat notify [set NAME [--agent A] -- CMD... | remove NAME]   this machine's wake hooks
   --as NAME (or set POOL_AGENT) says who is writing: claude, codex, ...  The window writes as operator.
 
 Wired Ethernet only: Wi-Fi, VPN and virtual adapters are never used. On Windows it runs
-as runtime\\thepool.exe / thepool-cli.exe (made once by SETUP_THE_POOL.bat) so local project's
+as runtime\\thepool.exe / thepool-cli.exe (made once by SETUP_THE_POOL.bat) so the local project's
 firewall block on python.exe is never involved. On Linux: python3 pool.py [same arguments].
 Standard library only; it sleeps between events and runs at below-normal priority.
 """
@@ -500,39 +501,95 @@ def receive(msg):
                     f":\n{text[:1500]}\n(Read the book with the pool read tool or: pool read)")
 
 
-def notify_here(to, message):
-    """The notification, no watcher needed: run this machine's own notify command from pool_data/notify.json,
-    {"command": [..., "{message}", ...], "agent": "optional: only wake for entries to this agent or everyone"}.
-    To deliver into an existing Codex session, register it from that session with:
-    python3 pool_codex_notify.py --register   (Windows: add --proxy <native codex.exe>)
-    The words only ever go in as text; nothing received is executed."""
-    try:
-        hook = json.loads((DATA / "notify.json").read_text(encoding="utf-8"))
-        agent = agent_name(hook.get("agent"))
-        if agent and to not in ("", NAME, f"{agent}@{NAME}"):
-            return  # addressed to another agent on this machine
-        args = [str(a).replace("{message}", message) for a in hook["command"]]
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return
+NOTIFY = DATA / "notify.json"
 
-    def run():
+
+def notify_hooks(value=None):
+    """This machine's notify hooks as {name: {"command": [...], "agent": "" or an agent}}.
+    pool_data/notify.json is either one hook, {"command": [..., "{message}", ...], "agent": "optional"}
+    (named "default"), or several, one per agent that wants waking:
+    {"hooks": {"codex": {"command": [...]}, "hermes": {"command": [...], "agent": "hermes"}}}."""
+    if value is None:
         try:
-            r = subprocess.run(args, capture_output=True, text=True, timeout=120,
-                               creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-            if r.returncode:
-                log(f"notify command failed: {(r.stderr or r.stdout).strip()[:200]}")
-        except (OSError, subprocess.SubprocessError) as e:
-            log(f"notify command failed: {e}")
-        finally:
+            value = json.loads(NOTIFY.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+    if not isinstance(value, dict):
+        return {}
+    raw = value.get("hooks") if "hooks" in value else {"default": value}
+    hooks = {}
+    for name, hook in (raw.items() if isinstance(raw, dict) else ()):
+        if isinstance(hook, dict) and isinstance(hook.get("command"), list) and hook["command"]:
+            hooks[str(name)] = {"command": [str(a) for a in hook["command"]], "agent": agent_name(hook.get("agent"))}
+    return hooks
+
+
+def hooks_for(to, hooks):
+    """Which hooks an entry wakes. To everyone or to the bare machine: all of them. To one agent here:
+    the hooks registered for that agent, or, when it has none, the hooks that take everything."""
+    if to in ("", NAME):
+        return list(hooks.values())
+    agent = agent_name(to.rsplit("@", 1)[0]) if to.endswith("@" + NAME) else ""
+    own = [h for h in hooks.values() if h["agent"] and h["agent"] == agent]
+    return own or [h for h in hooks.values() if not h["agent"]]
+
+
+def save_notify_hooks(hooks):
+    """Write notify.json in the several-hooks form, atomically (a crash never leaves half a file)."""
+    DATA.mkdir(parents=True, exist_ok=True)
+    body = {"hooks": {name: ({"command": h["command"], "agent": h["agent"]} if h["agent"] else {"command": h["command"]})
+                      for name, h in sorted(hooks.items())}}
+    write_file(NOTIFY, (json.dumps(body, indent=2) + "\n").encode("utf-8"))
+
+
+def notify_here(to, message):
+    """The notification, no watcher needed: run the hooks in pool_data/notify.json that this entry is for
+    (see notify_hooks). To deliver into an existing Codex session, register it from that session with:
+    python3 pool_codex_notify.py --register   (Windows: add --proxy <native codex.exe>)
+    Any other agent: pool notify set <name> [--agent <agent>] -- <command> ... {message} ...
+    The words only ever go in as text; nothing received is executed."""
+    for hook in hooks_for(to, notify_hooks()):
+        args = [a.replace("{message}", message) for a in hook["command"]]
+
+        def run(args=args):
+            try:
+                r = subprocess.run(args, capture_output=True, text=True, timeout=120,
+                                   creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                if r.returncode:
+                    log(f"notify command failed: {(r.stderr or r.stdout).strip()[:200]}")
+            except (OSError, subprocess.SubprocessError) as e:
+                log(f"notify command failed: {e}")
+            finally:
+                notification_slots.release()
+        if not notification_slots.acquire(blocking=False):  # each hook process takes one bounded slot
+            log("notify capacity reached; entry remains in the book for read/wait")
+            return
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except Exception:
             notification_slots.release()
-    if not notification_slots.acquire(blocking=False):
-        log("notify capacity reached; entry remains in the book for read/wait")
-        return
-    try:
-        threading.Thread(target=run, daemon=True).start()
-    except Exception:
-        notification_slots.release()
-        raise
+            raise
+
+
+def notify_command(args):
+    """pool notify [list] | set NAME [--agent AGENT] -- COMMAND... | remove NAME"""
+    hooks = notify_hooks()
+    if args.action == "set":
+        if not args.name or not args.command:
+            return 2, "usage: pool notify set NAME [--agent AGENT] -- COMMAND ... {message} ..."
+        command = args.command
+        if "{message}" not in " ".join(command):
+            return 2, "the command needs a {message} argument, where the entry's text goes"
+        hooks[agent_name(args.name) or args.name] = {"command": command, "agent": agent_name(args.agent)}
+        save_notify_hooks(hooks)
+    elif args.action == "remove":
+        if hooks.pop(agent_name(args.name) or str(args.name), None) is None:
+            return 1, f"no notify hook named {args.name!r}"
+        save_notify_hooks(hooks)
+    if not hooks:
+        return 0, "No notify hooks."
+    return 0, "\n".join(f"{name}: wakes for {('entries to ' + h['agent'] + ', the machine or everyone') if h['agent'] else 'everything not claimed by another hook'}\n  {' '.join(h['command'])}"
+                        for name, h in sorted(hooks.items()))
 
 
 def handle(conn, ip):
@@ -767,6 +824,12 @@ def start_node(mode):
     threading.Thread(target=listen_udp, args=(udp,), daemon=True).start()
     threading.Thread(target=announce_loop, daemon=True).start()
     log(f"started as {NAME} ({mode}); wired ports: {', '.join(map(str, wired)) or 'none'}")
+    if os.name == "nt" and (HERE / "pool_bluetooth.py").exists():
+        try:
+            import pool_bluetooth  # a Bluetooth device chosen in the window (The operator's phone) links again with the Pool
+            pool_bluetooth.autostart()
+        except Exception as e:
+            log(f"bluetooth: {e}")
 
 
 def finish_node():
@@ -873,6 +936,9 @@ def mcp_tools():
         tool("wait", "Block until someone writes something new (up to timeout_seconds, default 50, max 110), "
              "then return it.", {"timeout_seconds": {"type": "number"}}, []),
         tool("peers", "Machines in the pool: online or not, RAM use, status.", {}, []),
+        tool("sendfile", "Send a file from this machine (absolute path, about 15 MB at most). With 'to' only that "
+             "machine gets it (saved in its pool_data/files/); without 'to' every machine online does.",
+             {"path": s, "to": s}, ["path"]),
     ]
 
 
@@ -888,6 +954,12 @@ def call_tool(name, args, who):
     if name == "peers":
         load_peers()
         return peers_text()
+    if name == "sendfile":
+        path = Path(str(args["path"])).expanduser()
+        if not path.is_absolute() or not path.is_file():
+            raise ValueError(f"not a file (give an absolute path): {path}")
+        prepare_to_write()
+        return said_text(say("", args.get("to", ""), who, path=str(path)))
     raise ValueError(f"unknown tool {name}")
 
 
@@ -1126,6 +1198,10 @@ def run_gui():
     text.bind("<Shift-Return>", lambda _e: None)
     ttk.Button(compose, text="Write", command=send_text).grid(row=0, column=2, padx=(0, 6))
     ttk.Button(compose, text="Send file...", command=send_file).grid(row=0, column=3)
+    if os.name == "nt" and (HERE / "pool_bluetooth.py").exists():
+        import pool_bluetooth
+        ttk.Button(compose, text="Bluetooth...", command=lambda: pool_bluetooth.open_window(root, c)).grid(
+            row=0, column=4, sticky="w", padx=(6, 0))
 
     def close():
         if not viewer:
@@ -1206,7 +1282,16 @@ def main(argv):
     command("sendfile", "path").add_argument("--to", default="")
     for name in ("peers", "start", "stop", "status", "serve", "mcp", "migrate-config"):
         command(name)
-    args = ap.parse_args(argv)
+    p = command("notify")
+    p.add_argument("action", nargs="?", choices=("list", "set", "remove"), default="list")
+    p.add_argument("name", nargs="?")
+    p.add_argument("--agent", default="", help="wake only for entries to this agent, the machine or everyone")
+    split = argv.index("--") if "--" in argv else len(argv)
+    if "notify" in argv[:split]:  # its command comes after --, kept whole (options in it are the command's own)
+        args = ap.parse_args(argv[:split])
+        args.command = argv[split + 1:]
+    else:
+        args = ap.parse_args(argv)
     who = args.who
 
     if args.cmd == "migrate-config":
@@ -1223,6 +1308,10 @@ def main(argv):
     if args.cmd in ("start", "stop", "status"):
         code, text = {"start": start_background, "stop": stop_node, "status": show_status}[args.cmd]()
         print(text)
+        return code
+    if args.cmd == "notify":
+        code, text = notify_command(args)
+        print(text, file=sys.stderr if code else sys.stdout)
         return code
     if args.cmd == "peers":
         load_peers()

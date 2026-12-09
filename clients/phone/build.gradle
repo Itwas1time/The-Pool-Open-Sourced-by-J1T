@@ -1,0 +1,12 @@
+plugins { id 'com.android.application' version '8.7.3' }
+android {
+    namespace 'dev.thepool.phone'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'dev.thepool.phone'
+        minSdk 21
+        targetSdk 34
+        versionCode 14
+        versionName '0.14'
+    }
+}
